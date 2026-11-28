@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TechBid Live Bidding (sample)</title>
+<!--
+SAMPLE: TechBid live bidding with Firebase Firestore.
+Teams open this page. The organiser opens the same page with #organiser at the end of the link.
+
+SETUP (about 15 minutes)
+1. console.firebase.google.com > Add project (free Spark plan is enough).
+2. Build > Firestore Database > Create database.
+3. Build > Authentication > Sign-in method: enable "Anonymous" and "Email/Password".
+   Add one user with the organiser email and a password (Users tab).
+4. Firestore > Rules: paste the contents of firestore.rules.txt and put the organiser email in it. Publish.
+5. Project settings > Your apps > Web app: copy the config into FIREBASE_CONFIG below.
+6. Host it: Firebase Hosting, GitHub Pages or any https site, and add that domain under
+   Authentication > Settings > Authorized domains.
+7. Open the page with #organiser, sign in, click "Initialise" once. Then start lots.
+
+HOW THE TIME SYNC WORKS
+- The server holds the clock: endsAt is stored in Firestore and Firestore rules reject bids when
+  request.time (server time) is past endsAt. Phone clocks cannot cheat.
+- Each phone measures its offset from the server clock (pings) only to DISPLAY the countdown.
+- A bid is a transaction, so two simultaneous bids cannot both win: the first to commit wins.
+- A bid in the last 5 seconds extends endsAt to 5 seconds from now.
+- Only the organiser page closes a lot and deducts credits.
+
+KNOWN GAP (fix before a real event): highTeam is sent by the team's page, so a team could bid as
+another team. Add per-team sign-in (team code) or custom claims, and check it in the rules.
+-->
+<style>
+:root{--bg:#F8FAFC;--card:#fff;--ink:#0F172A;--muted:#64748B;--line:#E2E8F0;--acc:#4F46E5;--amb:#F59E0B;--ok:#16A34A;--bad:#DC2626}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font-family:-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+.wrap{max-width:560px;margin:0 auto;padding:16px}
+.logo{display:inline-block;background:var(--acc);color:#fff;font-weight:800;border-radius:10px;padding:6px 12px;font-size:20px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:14px;margin:12px 0}
+h2{margin:0 0 8px;font-size:13px;letter-spacing:.5px;text-transform:uppercase;color:var(--acc)}
+.big{font-size:34px;font-weight:900}
+.timer{font-size:54px;font-weight:900;text-align:center}
+.muted{color:var(--muted);font-size:13px}
+button,select,input{font-size:16px;padding:11px 14px;border-radius:10px;border:1px solid var(--line)}
+button{background:var(--acc);color:#fff;border:0;font-weight:700;cursor:pointer}
+button.alt{background:#EEF2FF;color:var(--acc)}
+button:disabled{opacity:.4}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+.msg{padding:10px;border-radius:10px;font-weight:700;margin-top:8px;display:none}
+.msg.ok{display:block;background:#DCFCE7;color:#166534}.msg.bad{display:block;background:#FEE2E2;color:#991B1B}
+table{width:100%;border-collapse:collapse;font-size:14px}td,th{padding:6px;border-bottom:1px solid var(--line);text-align:left}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <span class="logo">TechBid</span> <span class="muted" id="roleLabel"></span>
+  <div id="app"></div>
+</div>
+
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+<script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+<script>
+// ====== 1. PASTE YOUR FIREBASE CONFIG HERE ======
+const FIREBASE_CONFIG = {
+  apiKey: "YOUR_API_KEY",
+  authDomain: "YOUR_PROJECT.firebaseapp.com",
+  projectId: "YOUR_PROJECT_ID",
+  appId: "YOUR_APP_ID"
+};
+
+// ====== 2. EVENT SETTINGS ======
+const NUM_TEAMS = 12, START_CREDITS = 10000, MAX_TECHS = 3, MAX_BID = 3000, MIN_STEP = 100;
+const LOT_SECONDS = 20, EXTEND_MS = 5000;
+const PRICE  = {'AI':1000,'Cloud':700,'Data Analytics':600,'GPS / Mapping':500,'IoT':800,'Cybersecurity':900,'Computer Vision':1000,'Blockchain':800,'Robotics / Automation':1200};
+const COPIES = {'AI':5,'Cloud':5,'Data Analytics':5,'GPS / Mapping':4,'IoT':4,'Cybersecurity':4,'Computer Vision':3,'Blockchain':3,'Robotics / Automation':3};
+const TS = firebase.firestore.Timestamp;
+
+firebase.initializeApp(FIREBASE_CONFIG);
+const auth = firebase.auth(), db = firebase.firestore();
+const $ = id => document.getElementById(id);
+const app = $('app');
+const isOrganiser = location.hash === '#organiser';
+$('roleLabel').textContent = isOrganiser ? 'Organiser' : 'Team bidding';
+
+// ---------- server clock offset (used only to DISPLAY the countdown and to estimate times) ----------
+let offset = 0;
+const nowS = () => Date.now() + offset;
+async function syncClock(){
+  const ref = db.collection('pings').doc(auth.currentUser.uid);
+  let best = null;
+  for (let i = 0; i < 4; i++){
+    const t0 = Date.now();
+    await ref.set({t: firebase.firestore.FieldValue.serverTimestamp()});
+    const snap = await ref.get({source: 'server'});
+    const t1 = Date.now(), rtt = t1 - t0;
+    const o = snap.data().t.toMillis() - (t0 + t1) / 2;
+    if (!best || rtt < best.rtt) best = {rtt, o};
+  }
+  offset = best.o;
+}
+
+function showMsg(el, text, ok){ el.textContent = text; el.className = 'msg ' + (ok ? 'ok' : 'bad'); }
+function fmt(ms){ return Math.max(0, Math.ceil(ms / 1000)); }
+
+// =================================================================
+// TEAM PAGE
+// =================================================================
+async function teamPage(){
+  await auth.signInAnonymously();
+  await syncClock();
+  setInterval(() => syncClock().catch(()=>{}), 60000);
+
+  app.innerHTML = `
+  <div class="card"><h2>Your team</h2>
+    <select id="team"><option value="">Select team number</option>${Array.from({length:NUM_TEAMS},(_, i)=>`<option>${i+1}</option>`).join('')}</select></div>
+  <div class="card"><h2>Current lot</h2>
+    <div class="big" id="lot">Waiting for the auctioneer...</div>
+    <div class="muted" id="start"></div>
+    <div class="timer" id="timer">--</div>
+    <div>Highest bid: <b id="hb">-</b> by <b id="ht">-</b></div></div>
+  <div class="card"><h2>Your wallet</h2>
+    <div>Credits: <b id="cred">-</b></div><div>Technologies: <b id="techs">-</b></div></div>
+  <div class="card"><h2>Place a bid</h2>
+    <div class="row"><button class="alt" data-add="100">+100</button><button class="alt" data-add="200">+200</button><button class="alt" data-add="500">+500</button></div>
+    <div class="row"><input id="amt" type="number" inputmode="numeric" placeholder="Your bid" style="flex:1"><button id="bid">BID</button></div>
+    <div class="msg" id="msg"></div></div>`;
+
+  let cur = null, me = null, team = null, unsubTeam = null;
+
+  db.doc('auction/current').onSnapshot(s => {
+    cur = s.data(); if (!cur) return;
+    $('lot').textContent = cur.status === 'live' ? cur.lotName : (cur.status === 'sold' ? 'SOLD: ' + cur.lotName : (cur.status === 'unsold' ? 'Unsold: ' + cur.lotName : 'Waiting for the auctioneer...'));
+    $('start').textContent = cur.lotName ? 'Starting bid ' + cur.startBid : '';
+    $('hb').textContent = cur.highBid || '-'; $('ht').textContent = cur.highTeam ? 'Team ' + cur.highTeam : '-';
+    if (cur.status === 'live' && cur.highTeam && cur.highTeam !== team && me && me.lastBidLot === cur.lotNo) showMsg($('msg'), 'You were outbid!', false);
+  });
+
+  $('team').onchange = e => {
+    team = e.target.value; if (unsubTeam) unsubTeam();
+    if (!team) return;
+    unsubTeam = db.doc('teams/' + team).onSnapshot(s => { me = s.data(); if (!me) return;
+      $('cred').textContent = me.credits; $('techs').textContent = me.techs.length ? me.techs.join(', ') : 'none yet'; });
+  };
+
+  setInterval(() => {
+    if (cur && cur.status === 'live'){
+      const left = cur.endsAt.toMillis() - nowS();
+      $('timer').textContent = left > 0 ? fmt(left) : '0';
+    } else $('timer').textContent = '--';
+  }, 100);
+
+  document.querySelectorAll('[data-add]').forEach(b => b.onclick = () => {
+    const base = cur && cur.highBid ? cur.highBid : (cur ? cur.startBid - MIN_STEP : 0);
+    $('amt').value = base + Number(b.dataset.add);
+  });
+
+  $('bid').onclick = async () => {
+    const amount = Number($('amt').value), msg = $('msg');
+    if (!team) return showMsg(msg, 'Select your team first.', false);
+    $('bid').disabled = true;
+    try {
+      await placeBid(team, amount);
+      showMsg(msg, 'Bid placed: ' + amount, true);
+    } catch (err) {
+      showMsg(msg, err.code === 'permission-denied' ? 'Too late or outbid. Bid rejected.' : err.message, false);
+    }
+    $('bid').disabled = false;
+  };
+}
+
+// The bid is ONE transaction: read lot and wallet, check, then update. Two simultaneous bids cannot both win.
+async function placeBid(team, amount){
+  const curRef = db.doc('auction/current'), teamRef = db.doc('teams/' + team);
+  await db.runTransaction(async tx => {
+    const [c, t] = await Promise.all([tx.get(curRef), tx.get(teamRef)]);
+    const cur = c.data(), me = t.data();
+    if (!cur || cur.status !== 'live') throw new Error('No lot is live right now.');
+    const ends = cur.endsAt.toMillis();
+    if (nowS() >= ends) throw new Error('Too late: this lot has closed.');
+    if (amount < cur.startBid) throw new Error('Minimum bid is ' + cur.startBid + '.');
+    if (cur.highBid && amount < cur.highBid + MIN_STEP) throw new Error('Bid at least ' + (cur.highBid + MIN_STEP) + '.');
+    if (amount > MAX_BID) throw new Error('Maximum single bid is ' + MAX_BID + '.');
+    if (amount > me.credits) throw new Error('Not enough credits.');
+    if (me.techs.length >= MAX_TECHS) throw new Error('You already own ' + MAX_TECHS + ' technologies.');
+    if (me.techs.includes(cur.lotName)) throw new Error('You already own this technology.');
+    let newEnds = ends;
+    if (ends - nowS() < EXTEND_MS) newEnds = nowS() + EXTEND_MS;   // last-seconds extension
+    tx.update(curRef, {highBid: amount, highTeam: team, endsAt: TS.fromMillis(newEnds)});
+  });
+}
+
+// =================================================================
+// ORGANISER PAGE
+// =================================================================
+async function organiserPage(){
+  const email = prompt('Organiser email:'), pass = prompt('Password:');
+  await auth.signInWithEmailAndPassword(email, pass);
+  await syncClock();
+  setInterval(() => syncClock().catch(()=>{}), 60000);
+
+  app.innerHTML = `
+  <div class="card"><h2>Set up</h2><button id="init" class="alt">Initialise teams, stock and auction (once)</button></div>
+  <div class="card"><h2>Lot control</h2>
+    <div class="row"><select id="pick" style="flex:1"></select><button id="startLot">Start lot (${LOT_SECONDS}s)</button></div>
+    <div class="big" id="lot">-</div>
+    <div class="timer" id="timer">--</div>
+    <div>Highest: <b id="hb">-</b> by <b id="ht">-</b> <span class="muted" id="st"></span></div>
+    <div class="row"><button class="alt" id="undo">Undo last sale</button><button class="alt" id="csv">Export sales CSV</button></div>
+    <div class="msg" id="msg"></div></div>
+  <div class="card"><h2>Team wallets</h2><table><thead><tr><th>Team</th><th>Credits</th><th>Technologies</th></tr></thead><tbody id="wallets"></tbody></table></div>`;
+
+  let cur = null, stock = {};
+
+  db.doc('auction/stock').onSnapshot(s => {
+    stock = s.data() || {};
+    $('pick').innerHTML = Object.keys(PRICE).map(t => `<option value="${t}" ${!stock[t] ? 'disabled' : ''}>${t} (${stock[t] || 0} left, from ${PRICE[t]})</option>`).join('');
+  });
+  db.doc('auction/current').onSnapshot(s => {
+    cur = s.data(); if (!cur) return;
+    $('lot').textContent = cur.lotName ? cur.lotName : '-';
+    $('hb').textContent = cur.highBid || '-'; $('ht').textContent = cur.highTeam ? 'Team ' + cur.highTeam : '-';
+    $('st').textContent = '(' + cur.status + ')';
+  });
+  db.collection('teams').onSnapshot(s => {
+    const rows = []; s.forEach(d => rows.push({id: Number(d.id), ...d.data()}));
+    rows.sort((a, b) => a.id - b.id);
+    $('wallets').innerHTML = rows.map(r => `<tr><td>${r.id}</td><td>${r.credits}</td><td>${r.techs.join(', ') || '-'}</td></tr>`).join('');
+  });
+
+  // Countdown display + AUTO-CLOSE (only this page closes lots, so there are no double sales)
+  let closing = false;
+  setInterval(async () => {
+    if (!cur || cur.status !== 'live'){ $('timer').textContent = '--'; return; }
+    const left = cur.endsAt.toMillis() - nowS();
+    $('timer').textContent = left > 0 ? fmt(left) : '0';
+    if (left <= -300 && !closing){ closing = true; try { await closeLot(); } catch(e){ showMsg($('msg'), e.message, false); } closing = false; }
+  }, 100);
+
+  $('init').onclick = async () => {
+    if (!confirm('This resets all teams, stock and the auction. Continue?')) return;
+    const b = db.batch();
+    for (let i = 1; i <= NUM_TEAMS; i++) b.set(db.doc('teams/' + i), {credits: START_CREDITS, techs: []});
+    b.set(db.doc('auction/stock'), COPIES);
+    b.set(db.doc('auction/current'), {status: 'idle', lotNo: 0});
+    await b.commit(); showMsg($('msg'), 'Initialised.', true);
+  };
+
+  $('startLot').onclick = async () => {
+    const tech = $('pick').value;
+    try {
+      await db.runTransaction(async tx => {
+        const [c, s] = await Promise.all([tx.get(db.doc('auction/current')), tx.get(db.doc('auction/stock'))]);
+        if (c.data().status === 'live') throw new Error('A lot is already live.');
+        if (!s.data()[tech]) throw new Error('No copies left of ' + tech);
+        tx.set(db.doc('auction/current'), {status: 'live', lotName: tech, startBid: PRICE[tech], highBid: 0, highTeam: null,
+          lotNo: (c.data().lotNo || 0) + 1, endsAt: TS.fromMillis(nowS() + LOT_SECONDS * 1000)});
+      });
+      showMsg($('msg'), 'Lot started.', true);
+    } catch (e) { showMsg($('msg'), e.message, false); }
+  };
+
+  async function closeLot(){
+    await db.runTransaction(async tx => {
+      const cRef = db.doc('auction/current'), c = await tx.get(cRef), cur = c.data();
+      if (cur.status !== 'live' || nowS() < cur.endsAt.toMillis()) return;   // not ready, or already closed
+      if (!cur.highTeam){ tx.update(cRef, {status: 'unsold'}); return; }
+      const tRef = db.doc('teams/' + cur.highTeam), sRef = db.doc('auction/stock');
+      const [t, s] = await Promise.all([tx.get(tRef), tx.get(sRef)]);
+      const me = t.data(), st = s.data();
+      if (me.credits < cur.highBid || me.techs.length >= MAX_TECHS){ tx.update(cRef, {status: 'unsold'}); return; }
+      tx.update(tRef, {credits: me.credits - cur.highBid, techs: [...me.techs, cur.lotName]});
+      tx.update(sRef, {[cur.lotName]: st[cur.lotName] - 1});
+      tx.set(db.collection('sales').doc(), {lotNo: cur.lotNo, tech: cur.lotName, team: cur.highTeam, price: cur.highBid, at: firebase.firestore.FieldValue.serverTimestamp()});
+      tx.update(cRef, {status: 'sold'});
+    });
+  }
+
+  $('undo').onclick = async () => {
+    const q = await db.collection('sales').orderBy('at', 'desc').limit(1).get();
+    if (q.empty) return showMsg($('msg'), 'No sales to undo.', false);
+    const sale = q.docs[0];
+    if (!confirm('Undo: ' + sale.data().tech + ' sold to Team ' + sale.data().team + ' for ' + sale.data().price + '?')) return;
+    await db.runTransaction(async tx => {
+      const d = sale.data(), tRef = db.doc('teams/' + d.team), sRef = db.doc('auction/stock');
+      const [t, s] = await Promise.all([tx.get(tRef), tx.get(sRef)]);
+      tx.update(tRef, {credits: t.data().credits + d.price, techs: t.data().techs.filter(x => x !== d.tech)});
+      tx.update(sRef, {[d.tech]: s.data()[d.tech] + 1});
+      tx.delete(sale.ref);
+    });
+    showMsg($('msg'), 'Sale undone.', true);
+  };
+
+  $('csv').onclick = async () => {
+    const q = await db.collection('sales').orderBy('at').get();
+    const lines = ['lot,technology,team,price'];
+    q.forEach(d => { const x = d.data(); lines.push([x.lotNo, '"' + x.tech + '"', x.team, x.price].join(',')); });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([lines.join('\n')], {type: 'text/csv'}));
+    a.download = 'techbid_sales.csv'; a.click();
+  };
+}
+
+(isOrganiser ? organiserPage() : teamPage()).catch(e => { app.innerHTML = '<div class="card"><b>Could not start:</b> ' + e.message + '</div>'; });
+</script>
+</body>
+</html>
